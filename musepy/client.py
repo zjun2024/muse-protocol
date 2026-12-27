@@ -14,8 +14,8 @@ from curl_cffi import requests as cr
 
 BASE = "https://muse.ai"
 
-# onboarding 页面提交的 TOS 版本号，随站点更新可能变化
-TOS_VERSION = "ntm_create_account:default_v1_meta_account_v3+docs_v2"
+# onboarding 页面提交的 TOS 版本号，作为兜底默认值
+TOS_VERSION_FALLBACK = "ntm_create_account:default_v1_meta_account_v3+docs_v2"
 
 HEADERS_JSON = {
     "accept": "*/*",
@@ -64,6 +64,7 @@ class MuseClient:
                             proxies={"http": proxy, "https": proxy} if proxy else None,
                             timeout=timeout)
         self.csrf = None
+        self._tos_version = None  # 动态 TOS 版本，从 confirm-otp 响应提取
 
     # ---------- 基础设施 ----------
 
@@ -119,7 +120,7 @@ class MuseClient:
         return self._json(r)
 
     def confirm_otp(self, code):
-        """关键：supports_muse_link_transparency 必须为 true"""
+        """关键：supports_muse_link_transparency 必须为 true；同时提取动态 TOS 版本"""
         r = self.s.post(BASE + "/api/auth/native/confirm-otp", impersonate=self.fp,
                         headers=self._auth_headers(),
                         data=json.dumps({"otp_code": code,
@@ -127,7 +128,22 @@ class MuseClient:
                                          "supports_muse_link_transparency": True}))
         if r.status_code != 200:
             raise MuseError(f"confirm-otp {r.status_code}: {r.text[:120]}")
-        return self._json(r)
+        data = self._json(r)
+
+        # 从响应里尽可能提取动态 tos content_version
+        tos = data.get("tos") or data.get("tos_content") or {}
+        ver = (
+            tos.get("content_version")
+            or tos.get("contentVersion")
+            or data.get("tos_content_version")
+            or data.get("tosContentVersion")
+        )
+        # 也兼容 registration_state / meta 等嵌套结构
+        if not ver and isinstance(data.get("meta"), dict):
+            ver = data["meta"].get("tos_content_version")
+        self._tos_version = ver or self._tos_version
+
+        return data
 
     def register_completion(self, date_of_birth, first_name, last_name, remember_device=True):
         """
@@ -140,13 +156,13 @@ class MuseClient:
             "date_of_birth": date_of_birth,
             "first_name": first_name,
             "last_name": last_name,
-            "tos_content_version": TOS_VERSION,
+            "tos_content_version": self._tos_version or TOS_VERSION_FALLBACK,
             "remember_device": remember_device,
         }
         r = self.s.post(BASE + "/api/auth/native/register-completion", impersonate=self.fp,
                         headers=self._auth_headers(), data=json.dumps(body))
         if r.status_code != 200:
-            raise MuseError(f"register-completion {r.status_code}: {r.text[:120]}")
+            raise MuseError(f"register-completion {r.status_code}: {r.text[:200]}")
         data = self._json(r)
         self.account_id = (data.get("auth_meta_session") or {}).get("frl_account_id")
         return data
